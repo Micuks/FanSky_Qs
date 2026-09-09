@@ -24,7 +24,7 @@ export async function UseModel(e, Prefix = false) {
         // 处理以 #dd 开头的消息，不论是否艾特机器人
         // ...
 
-    } else if ((e.msg + "").startsWith('#')) {
+    } else if ((e.msg + "").startsWith('#') && !(e.atBot || e.atme)) {
         // 以 # 开头但不是以 #dd 开头的消息不处理
         return false;
     } else if (e.atBot || e.atme) {

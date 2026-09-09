@@ -6,6 +6,7 @@ import {segment} from 'oicq'
 import getCfg from "../../models/getCfg.js";
 import * as url from "url";
 import fetch from 'node-fetch'
+import { buildConversationContext, conversationKey, withoutImages } from './ConversationContext.js'
 // 可选引用 l-plugin 的 Markdown 渲染能力（动态导入，失败则回退为文本）
 let _renderMarkdownImage = null
 let _renderTried = false
@@ -189,7 +190,7 @@ export async function ModelGPT3Turbo(e, OpenAI_Key, Json, GetResult, AIResMsg = 
                             headers,
                             agent: await getAgent(Proxy),
                             body: data,
-                            timeout: 20000
+                            signal: AbortSignal.timeout(120000)
                         };
                         let response = {};
                         try {
@@ -217,6 +218,23 @@ export async function ModelGPT3Turbo(e, OpenAI_Key, Json, GetResult, AIResMsg = 
                     msg = msg.slice(3);
                 }
                 msg = msg.trim()
+                await redis.set(`FanSky:OpenAI:Status:${e.user_id}`, JSON.stringify({Status: 1}))
+                await redis.expire(`FanSky:OpenAI:Status:${e.user_id}`, 240)
+                const planner = async messages => {
+                    const model = (Json.Model_list || [])[Number(Json.Model) - 1] || 'gpt-3.5-turbo'
+                    let base = String(Json.requestUrl || Json.RequestURL || 'https://api.openai.com/v1').replace(/\/$/, '')
+                    if (!/\/v\d+$/.test(base)) base += '/v1'
+                    const response = await fetch(`${base}/chat/completions`, {
+                        method: 'POST', headers: {'Content-Type': 'application/json', Authorization: `Bearer ${OpenAI_Key.trim()}`},
+                        agent: await getAgent(/^http:\/\/(localhost|127\.0\.0\.1)/.test(base) ? 'http://0.0.0.0:0' : `http://${Addr}:${Port}`),
+                        body: JSON.stringify({model, messages, max_tokens: 1000}), signal: AbortSignal.timeout(60000)
+                    })
+                    if (!response.ok) throw new Error(`Intent request HTTP ${response.status}`)
+                    return (await response.json()).choices?.[0]?.message?.content
+                }
+                const context = await buildConversationContext(e, msg, {
+                    planner, history: Moudel1List[conversationKey(e)]?.messages || []
+                })
                 if(e.guild_id){
                     logger.info('处理插件：FanSky_Qs-OpenAI模型1:' + `\n群：${e.guild_id}\n` + 'QQ:' + `${e.author.id}\n` + `消息：${msg}`)
                 }else{
@@ -233,8 +251,6 @@ export async function ModelGPT3Turbo(e, OpenAI_Key, Json, GetResult, AIResMsg = 
                     e.reply("没有检测到任何人设，请重启或联系开发人员检查问题")
                     return false
                 }
-                await redis.set(`FanSky:OpenAI:Status:${e.user_id}`, JSON.stringify({Status: 1}))
-                await redis.expire(`FanSky:OpenAI:Status:${e.user_id}`, 20); //设置过期时间,20s
                 // 选择模型：优先使用配置中的 Model_list 与 Model 序号
                 const OpenStatus2 = JSON.parse(await redis.get(`FanSky:FunctionOFF`)) || {}
                 const modelList2 = Array.isArray(Json.Model_list) ? Json.Model_list : []
@@ -249,26 +265,38 @@ export async function ModelGPT3Turbo(e, OpenAI_Key, Json, GetResult, AIResMsg = 
                     ]
                 }
 
-                if (!Moudel1List[e.user_id]) {
-                    DataList.messages.push({role: 'user', content: msg})
-                    Moudel1List[e.user_id] = DataList
-                    Moudel1Num[e.user_id] = 1
+                // Keep history scoped to this bot, chat and user; old image URLs must not be resent.
+                for (const turn of Moudel1List[conversationKey(e)]?.messages || []) {
+                    turn.content = withoutImages(turn.content)
+                }
+                if (!Moudel1List[conversationKey(e)]) {
+                    DataList.messages.push({role: 'user', content: context.content})
+                    Moudel1List[conversationKey(e)] = DataList
+                    Moudel1Num[conversationKey(e)] = 1
                 } else {
                     /** 先对比一下本次预设的人设是否与上次一致，如果不一致则重置重新开始*/
-                    if (Moudel1List[e.user_id].messages[0].content !== Persona) {
+                    if (Moudel1List[conversationKey(e)].messages[0].content !== Persona) {
                         e.reply('AI检测到人设已经改变，已重置记忆，生成中...', true, {recallMsg: 10})
-                        DataList.messages.push({role: 'user', content: msg})
-                        Moudel1List[e.user_id] = DataList
-                        Moudel1Num[e.user_id] = 1
+                        DataList.messages.push({role: 'user', content: context.content})
+                        Moudel1List[conversationKey(e)] = DataList
+                        Moudel1Num[conversationKey(e)] = 1
                     } else {
-                        Moudel1List[e.user_id].messages.push({role: 'user', content: msg})
-                        Moudel1Num[e.user_id]++
+                        Moudel1List[conversationKey(e)].messages.push({role: 'user', content: context.content})
+                        Moudel1Num[conversationKey(e)]++
                     }
                 }
-                logger.info(Moudel1List[e.user_id])
+                const requestData = {
+                    ...Moudel1List[conversationKey(e)],
+                    messages: [
+                        Moudel1List[conversationKey(e)].messages[0],
+                        {role: 'system', content: context.system},
+                        ...Moudel1List[conversationKey(e)].messages.slice(1)
+                    ]
+                }
+                logger.info(`[FanSky_Qs][context] quote=${context.quoteStatus} images=${context.imageCount} help=${context.helpMatched} plan=${context.planStatus} game=${context.game} commands=${context.knowledgeCount}`)
                 if (SelectProxy === "AFanSKyQs") {
                     const data = {
-                        prompt: (Moudel1List[e.user_id]).messages
+                        prompt: requestData.messages
                     }
                     try {
                         axios({
@@ -298,8 +326,8 @@ export async function ModelGPT3Turbo(e, OpenAI_Key, Json, GetResult, AIResMsg = 
                                     recallMsg: 15
                                 })
                             } else {
-                                delete Moudel1List[e.user_id]
-                                delete Moudel1Num[e.user_id]
+                                delete Moudel1List[conversationKey(e)]
+                                delete Moudel1Num[conversationKey(e)]
                                 await e.reply("\n[fGet返回]返回数据异常，已重置记忆", false, {at: true, recallMsg: 10})
                             }
                             logger.info(error)
@@ -307,8 +335,8 @@ export async function ModelGPT3Turbo(e, OpenAI_Key, Json, GetResult, AIResMsg = 
                         })
                     } catch (err) {
                         logger.info(err)
-                        delete Moudel1List[e.user_id]
-                        delete Moudel1Num[e.user_id]
+                        delete Moudel1List[conversationKey(e)]
+                        delete Moudel1Num[conversationKey(e)]
                         await redis.del(`FanSky:OpenAI:Status:${e.user_id}`);
                         await e.reply("\n[发起fGet]发起请求异常，已重置记忆", false, {at: true, recallMsg: 10})
                     }
@@ -337,13 +365,13 @@ export async function ModelGPT3Turbo(e, OpenAI_Key, Json, GetResult, AIResMsg = 
                         'Content-Type': 'application/json',
                         'Authorization': `Bearer ${OPENAI_API_KEY}`
                     };
-                    const data = JSON.stringify(Moudel1List[e.user_id]);
+                    const data = JSON.stringify(requestData);
                     const param = {
                         method: 'POST',
                         headers,
                         agent: await getAgent(Proxy),
                         body: data,
-                        timeout: 20000
+                        signal: AbortSignal.timeout(120000)
                     };
                     let response = {};
                     try {
@@ -351,24 +379,24 @@ export async function ModelGPT3Turbo(e, OpenAI_Key, Json, GetResult, AIResMsg = 
                     } catch (error) {
                         await e.reply("\n[Fetch]报错惹，可能没有设置代理~", false, {at: true, recallMsg: 10})
                         await redis.del(`FanSky:OpenAI:Status:${e.user_id}`);
-                        delete Moudel1List[e.user_id]
-                        delete Moudel1Num[e.user_id]
+                        delete Moudel1List[conversationKey(e)]
+                        delete Moudel1Num[conversationKey(e)]
                         logger.info(error)
                         return false
                     }
                     await redis.del(`FanSky:OpenAI:Status:${e.user_id}`);
                     if (!response.ok) {
-                        await e.reply("\n[Response]接口请求异常~\n请检查代理设置", false, {at: true, recallMsg: 10})
-                        delete Moudel1List[e.user_id]
-                        delete Moudel1Num[e.user_id]
+                        await e.reply(context.imageCount ? "引用图片的获取、解析或模型请求失败，暂时无法读图。请重新引用图片再试。" : "\n[Response]接口请求异常~\n请检查代理设置", false, {at: true, recallMsg: 10})
+                        delete Moudel1List[conversationKey(e)]
+                        delete Moudel1Num[conversationKey(e)]
                         logger.info(response)
                         return false
                     }
                     const res = await response.json();
                     if (!res) {
                         await e.reply("[返回数据]接口数据为空~", true, {recallMsg: 10})
-                        delete Moudel1List[e.user_id]
-                        delete Moudel1Num[e.user_id]
+                        delete Moudel1List[conversationKey(e)]
+                        delete Moudel1Num[conversationKey(e)]
                         return false
                     }
                     await redis.del(`FanSky:OpenAI:Status:${e.user_id}`);
@@ -414,8 +442,8 @@ async function SendResMsg(e, response, Json, GetResult) {
     if (!content) {
         logger.info('[FanSky_Qs][SendResMsg] 无有效内容，原始返回：')
         logger.info(JSON.stringify(data || {}, null, 2))
-        delete Moudel1List[e.user_id]
-        delete Moudel1Num[e.user_id]
+        delete Moudel1List[conversationKey(e)]
+        delete Moudel1Num[conversationKey(e)]
         await redis.del(`FanSky:OpenAI:Status:${e.user_id}`);
         await e.reply('\n[接口返回异常] 未获取到内容，请检查请求地址/模型名/Key', false, {at: true, recallMsg: 10})
         return false
@@ -431,15 +459,15 @@ async function SendResMsg(e, response, Json, GetResult) {
                 const img = await renderer(result, { saveId: `openai_${e.user_id || e.group_id || Date.now()}` })
                 if (img) {
                     await e.reply(img)
-                    Moudel1List[e.user_id].messages.push({role: 'assistant', content: result})
+                    Moudel1List[conversationKey(e)].messages.push({role: 'assistant', content: result})
                     await redis.del(`FanSky:OpenAI:Status:${e.user_id}`);
-                    if (Moudel1Num[e.user_id] >= 10 && !e.isMaster) {
-                        delete Moudel1List[e.user_id]
-                        delete Moudel1Num[e.user_id]
+                    if (Moudel1Num[conversationKey(e)] >= 10 && !e.isMaster) {
+                        delete Moudel1List[conversationKey(e)]
+                        delete Moudel1Num[conversationKey(e)]
                     }
                     if (Json.ModelMode === 1) {
-                        delete Moudel1List[e.user_id]
-                        delete Moudel1Num[e.user_id]
+                        delete Moudel1List[conversationKey(e)]
+                        delete Moudel1Num[conversationKey(e)]
                     }
                     return false
                 }
@@ -450,7 +478,7 @@ async function SendResMsg(e, response, Json, GetResult) {
     }
     if (GetResult === '不限') {
         if (response.data.choices[0].message.content.length > Json.Text_img) {
-            // MsgList = [`${result}`, `${NowTime}\n魔晶：${GetResult}\n重置：${10 - Moudel1Num[e.user_id]}\n${response.data.choices[0].message.content.length}字`]
+            // MsgList = [`${result}`, `${NowTime}\n魔晶：${GetResult}\n重置：${10 - Moudel1Num[conversationKey(e)]}\n${response.data.choices[0].message.content.length}字`]
             //取result的前30个字符
             MsgList = [`${result}`]
             let SendMsg = await QQMsg(MsgList, e)
@@ -473,7 +501,7 @@ async function SendResMsg(e, response, Json, GetResult) {
         }
     } else {
         if (response.data.choices[0].message.content.length > Json.Text_img) {
-            // MsgList = [`${result}`, `${NowTime}\n魔晶：${GetResult}\n重置：${10 - Moudel1Num[e.user_id]}\n${response.data.choices[0].message.content.length}字`]
+            // MsgList = [`${result}`, `${NowTime}\n魔晶：${GetResult}\n重置：${10 - Moudel1Num[conversationKey(e)]}\n${response.data.choices[0].message.content.length}字`]
             MsgList = [`${result}`]
             let SendMsg = await QQMsg(MsgList, e)
             if (e.isGroup) {
@@ -493,19 +521,19 @@ async function SendResMsg(e, response, Json, GetResult) {
                 await e.reply([await e.friend.makeForwardMsg(SendMsg)])
             }
         } else {
-            // SendResult = `魔晶：${GetResult} | 重置：${10 - Moudel1Num[e.user_id]} | ${response.data.choices[0].message.content.length}字\n` + result
+            // SendResult = `魔晶：${GetResult} | 重置：${10 - Moudel1Num[conversationKey(e)]} | ${response.data.choices[0].message.content.length}字\n` + result
             e.reply("\n" + result, false, {at: true})
         }
     }
-    Moudel1List[e.user_id].messages.push({role: 'assistant', content: result})
+    Moudel1List[conversationKey(e)].messages.push({role: 'assistant', content: result})
     await redis.del(`FanSky:OpenAI:Status:${e.user_id}`);
-    if (Moudel1Num[e.user_id] >= 10 && !e.isMaster) {
-        delete Moudel1List[e.user_id]
-        delete Moudel1Num[e.user_id]
+    if (Moudel1Num[conversationKey(e)] >= 10 && !e.isMaster) {
+        delete Moudel1List[conversationKey(e)]
+        delete Moudel1Num[conversationKey(e)]
     }
     if (Json.ModelMode === 1) {
-        delete Moudel1List[e.user_id]
-        delete Moudel1Num[e.user_id]
+        delete Moudel1List[conversationKey(e)]
+        delete Moudel1Num[conversationKey(e)]
     }
     return false
 }
@@ -520,11 +548,11 @@ export async function ResetGPT3TurboList(e) {
         if (await redis.get(`FanSky:OpenAI:Status:${e.user_id}`)) {
             await redis.del(`FanSky:OpenAI:Status:${e.user_id}`)
         }
-        if (Moudel1List[e.user_id]) {
-            delete Moudel1List[e.user_id]
+        if (Moudel1List[conversationKey(e)]) {
+            delete Moudel1List[conversationKey(e)]
         }
-        if (Moudel1Num[e.user_id]) {
-            delete Moudel1Num[e.user_id]
+        if (Moudel1Num[conversationKey(e)]) {
+            delete Moudel1Num[conversationKey(e)]
         }
     } catch (err) {
         logger.info(err)

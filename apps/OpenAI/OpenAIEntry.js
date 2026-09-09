@@ -18,6 +18,7 @@ import {PersonList, UsePerson} from "./UseDefaultPerson.js";
 import {setOpenAIProxy} from "./setOpenAIProxy.js";
 import {OpenAIQuota} from "./OpenAIQuota.js";
 import fs from "fs";
+import {writeKnowledgeSnapshot} from "./KnowledgeIndex.js";
 
 export class OpenAIEntry extends plugin {
     constructor() {
@@ -118,6 +119,11 @@ export class OpenAIEntry extends plugin {
             ]
         })
     };
+
+    async init() {
+        const timer = setTimeout(() => writeKnowledgeSnapshot().catch(() => logger.warn('[FanSky_Qs][knowledge] registry snapshot failed')), 15000)
+        timer.unref()
+    }
 
     async PrefixAI(e) {
         let OpenStatus = JSON.parse(await redis.get(`FanSky:FunctionOFF`));
